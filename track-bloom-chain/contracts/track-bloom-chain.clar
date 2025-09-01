@@ -26,7 +26,7 @@
 (define-data-var contract-active bool true)
 (define-data-var total-recalls uint u0)
 (define-data-var recall-counter uint u0)
-(define-data-var bloom-filter-hash (buff 32) 0x00)
+(define-data-var bloom-filter-hash (buff 32) 0x0000000000000000000000000000000000000000000000000000000000000000)
 (define-data-var ml-model-version uint u1)
 (define-data-var governance-threshold uint u3)
 
@@ -135,6 +135,58 @@
   (is-some (map-get? products { product-id: product-id }))
 )
 
+;; Helper Functions
+(define-private (verify-bloom-filter (proof (buff 32)) (product-bloom (buff 32)))
+  ;; Simplified bloom filter verification - would use actual implementation
+  (is-eq proof product-bloom)
+)
+
+(define-private (validate-product-list (product-ids (list 100 (string-ascii 64))))
+  (fold validate-single-product product-ids true)
+)
+
+(define-private (validate-single-product (product-id (string-ascii 64)) (prev-valid bool))
+  (and prev-valid (is-valid-product product-id))
+)
+
+(define-private (mark-products-recalled (product-ids (list 100 (string-ascii 64))) (recall-id uint))
+  (fold mark-single-product-recalled product-ids (ok true))
+)
+
+(define-private (mark-single-product-recalled (product-id (string-ascii 64)) (prev-result (response bool uint)))
+  (match prev-result
+    success-val
+    (match (map-get? products { product-id: product-id })
+      product-data
+      (begin
+        (map-set products
+          { product-id: product-id }
+          (merge product-data {
+            is-recalled: true,
+            recall-id: (some (var-get recall-counter))
+          })
+        )
+        (ok true)
+      )
+      ERR-INVALID-PRODUCT
+    )
+    error-val (err error-val)
+  )
+)
+
+(define-private (reward-transparency-tokens (recipient principal))
+  (match (map-get? suppliers { supplier-address: recipient })
+    supplier-data
+    (map-set suppliers
+      { supplier-address: recipient }
+      (merge supplier-data {
+        transparency-tokens: (+ (get transparency-tokens supplier-data) TRANSPARENCY-TOKEN-REWARD)
+      })
+    )
+    false
+  )
+)
+
 ;; Owner/Admin Functions
 (define-public (initialize-contract (initial-bloom-hash (buff 32)))
   (begin
@@ -236,6 +288,7 @@
   (let
     (
       (new-recall-id (+ (var-get recall-counter) u1))
+      (empty-suppliers (list))
       (recall-data {
         product-ids: product-ids,
         initiator: tx-sender,
@@ -244,7 +297,7 @@
         contamination-score: u0,
         timestamp: block-height,
         status: "ACTIVE",
-        affected-suppliers: (list),
+        affected-suppliers: empty-suppliers,
         notification-count: u0,
         is-automated: false
       })
@@ -262,7 +315,7 @@
     (map-set recalls { recall-id: new-recall-id } recall-data)
     
     ;; Mark products as recalled
-    (mark-products-recalled product-ids new-recall-id)
+    (unwrap! (mark-products-recalled product-ids new-recall-id) ERR-INVALID-PRODUCT)
     
     ;; Reward transparency tokens
     (reward-transparency-tokens tx-sender)
@@ -278,6 +331,7 @@
   (let
     (
       (new-recall-id (+ (var-get recall-counter) u1))
+      (empty-suppliers (list))
     )
     (asserts! (var-get contract-active) ERR-UNAUTHORIZED)
     (asserts! (>= contamination-level CONTAMINATION-THRESHOLD) ERR-CONTAMINATION-THRESHOLD)
@@ -293,7 +347,7 @@
         contamination-score: contamination-level,
         timestamp: block-height,
         status: "ACTIVE",
-        affected-suppliers: (list),
+        affected-suppliers: empty-suppliers,
         notification-count: u0,
         is-automated: true
       }
@@ -311,7 +365,7 @@
       }
     )
     
-    (mark-products-recalled affected-products new-recall-id)
+    (unwrap! (mark-products-recalled affected-products new-recall-id) ERR-INVALID-PRODUCT)
     (ok new-recall-id)
   )
 )
@@ -325,4 +379,125 @@
     (asserts! (is-authorized-supplier tx-sender) ERR-SUPPLIER-QUARANTINED)
     
     ;; Verify bloom filter proof
-    (asserts! (verify-bloom-filter verification-proof (get bloom-hash product-data))
+    (asserts! (verify-bloom-filter verification-proof (get bloom-hash product-data)) ERR-INVALID-BLOOM-FILTER)
+    
+    (map-set products
+      { product-id: product-id }
+      (merge product-data { authenticity-verified: true })
+    )
+    
+    ;; Reward compliance tokens
+    (match (map-get? suppliers { supplier-address: tx-sender })
+      supplier-data
+      (map-set suppliers
+        { supplier-address: tx-sender }
+        (merge supplier-data {
+          compliance-tokens: (+ (get compliance-tokens supplier-data) COMPLIANCE-TOKEN-REWARD)
+        })
+      )
+      false
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (update-compliance-score (supplier principal) (new-score uint))
+  (begin
+    (asserts! (is-contract-owner) ERR-UNAUTHORIZED)
+    (asserts! (is-some (map-get? suppliers { supplier-address: supplier })) ERR-INVALID-SUPPLIER)
+    (asserts! (<= new-score u100) ERR-INVALID-COMPLIANCE-SCORE)
+    
+    (map-set suppliers
+      { supplier-address: supplier }
+      (merge
+        (unwrap! (map-get? suppliers { supplier-address: supplier }) ERR-INVALID-SUPPLIER)
+        { compliance-score: new-score }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (resolve-recall (recall-id uint) (resolution-status (string-ascii 16)))
+  (let
+    (
+      (recall-data (unwrap! (map-get? recalls { recall-id: recall-id }) ERR-INVALID-RECALL-STATUS))
+    )
+    (asserts! (var-get contract-active) ERR-UNAUTHORIZED)
+    (asserts! (or (is-contract-owner) (is-eq tx-sender (get initiator recall-data))) ERR-UNAUTHORIZED)
+    (asserts! (is-eq (get status recall-data) "ACTIVE") ERR-INVALID-RECALL-STATUS)
+    
+    (map-set recalls
+      { recall-id: recall-id }
+      (merge recall-data { status: resolution-status })
+    )
+    (ok true)
+  )
+)
+
+;; Read-only Functions
+(define-read-only (get-product-info (product-id (string-ascii 64)))
+  (map-get? products { product-id: product-id })
+)
+
+(define-read-only (get-recall-info (recall-id uint))
+  (map-get? recalls { recall-id: recall-id })
+)
+
+(define-read-only (get-supplier-info (supplier principal))
+  (map-get? suppliers { supplier-address: supplier })
+)
+
+(define-read-only (get-contract-stats)
+  {
+    total-recalls: (var-get total-recalls),
+    active: (var-get contract-active),
+    ml-version: (var-get ml-model-version)
+  }
+)
+
+(define-read-only (check-product-recalled (product-id (string-ascii 64)))
+  (match (map-get? products { product-id: product-id })
+    product-data (get is-recalled product-data)
+    false
+  )
+)
+
+(define-read-only (get-supplier-reputation (supplier principal))
+  (match (map-get? suppliers { supplier-address: supplier })
+    supplier-data (get reputation-score supplier-data)
+    u0
+  )
+)
+
+(define-read-only (is-supplier-quarantined (supplier principal))
+  (match (map-get? suppliers { supplier-address: supplier })
+    supplier-data 
+    (if (get is-quarantined supplier-data)
+      (match (get quarantine-end supplier-data)
+        end-block (< block-height end-block)
+        true
+      )
+      false
+    )
+    false
+  )
+)
+
+;; Emergency Functions
+(define-public (emergency-pause)
+  (begin
+    (asserts! (is-contract-owner) ERR-UNAUTHORIZED)
+    (var-set contract-active false)
+    (ok true)
+  )
+)
+
+(define-public (emergency-resume)
+  (begin
+    (asserts! (is-contract-owner) ERR-UNAUTHORIZED)
+    (var-set contract-active true)
+    (ok true)
+  )
+)
